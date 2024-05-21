@@ -1163,7 +1163,7 @@ impl Default for WordCompletion {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            evil: true,
+            evil: false,
             scrolloff: 5,
             scroll_lines: 3,
             mouse: true,
@@ -1230,6 +1230,15 @@ impl Default for Config {
             buffer_picker: BufferPickerConfig::default(),
             workspace_trust: WorkspaceTrustConfig::default(),
         }
+    }
+}
+
+impl Config {
+    pub fn default_evil() -> Self {
+        let mut config = Config::default();
+        config.evil = true;
+        config.statusline.mode = ModeConfig::default_evil();
+        return config;
     }
 }
 
