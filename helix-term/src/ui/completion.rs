@@ -1,13 +1,13 @@
+use crate::handlers::completion::LspCompletionItem;
 use crate::ui::{menu, Markdown, Menu, Popup, PromptEvent};
 use crate::{
     compositor::{Component, Context, Event, EventResult},
     handlers::completion::{
-        trigger_auto_completion, CompletionItem, CompletionResponse, LspCompletionItem,
-        ResolveHandler,
+        trigger_auto_completion, CompletionItem, CompletionResponse, ResolveHandler,
     },
 };
 use helix_core::snippets::{ActiveSnippet, RenderedSnippet, Snippet};
-use helix_core::{self as core, chars, fuzzy::MATCHER, Change, Transaction};
+use helix_core::{self as core, chars, fuzzy::MATCHER, Assoc, Change, Transaction};
 use helix_lsp::{lsp, util, OffsetEncoding};
 use helix_view::{
     editor::CompleteAction,
@@ -28,7 +28,7 @@ use std::cmp::Reverse;
 impl menu::Item for CompletionItem {
     type Data = Style;
 
-    fn format(&self, dir_style: &Self::Data) -> menu::Row {
+    fn format(&self, dir_style: &Self::Data) -> menu::Row<'_> {
         let deprecated = match self {
             CompletionItem::Lsp(LspCompletionItem { item, .. }) => {
                 item.deprecated.unwrap_or_default()
@@ -76,7 +76,7 @@ impl menu::Item for CompletionItem {
                         // digit hex code at the end for the color. The extra 1 digit is for the '#'
                         text.get(text.len().checked_sub(7)?..)
                     })
-                    .and_then(Color::from_hex)
+                    .and_then(|c| Color::from_hex(c).ok())
                     .map_or("color".into(), |color| {
                         Spans::from(vec![
                             Span::raw("color "),
@@ -214,7 +214,7 @@ impl Completion {
                     doc.append_changes_to_history(view);
 
                     // item always present here
-                    let (transaction, additional_edits, snippet) = match item.clone() {
+                    let (transaction, additional_edits, snippet, command) = match item.clone() {
                         CompletionItem::Lsp(mut item) => {
                             let language_server = language_server!(item);
 
@@ -238,18 +238,21 @@ impl Completion {
                                 replace_mode,
                             );
                             let add_edits = item.item.additional_text_edits;
+                            let command = item.item.command.map(|command| (command, item.provider));
 
                             (
                                 transaction,
                                 add_edits.map(|edits| (edits, encoding)),
                                 snippet,
+                                command,
                             )
                         }
                         CompletionItem::Other(core::CompletionItem { transaction, .. }) => {
-                            (transaction, None, None)
+                            (transaction, None, None, None)
                         }
                     };
 
+                    let original = doc.text().clone();
                     doc.apply(&transaction, view.id);
                     let placeholder = snippet.is_some();
                     if let Some(snippet) = snippet {
@@ -268,13 +271,32 @@ impl Completion {
                     // TODO: add additional _edits to completion_changes?
                     if let Some((additional_edits, offset_encoding)) = additional_edits {
                         if !additional_edits.is_empty() {
-                            let transaction = util::generate_transaction_from_edits(
-                                doc.text(),
+                            // The spec places these in the text before the completion.
+                            let edits = util::generate_transaction_from_edits(
+                                &original,
                                 additional_edits,
                                 offset_encoding, // TODO: should probably transcode in Client
                             );
+                            let completion = transaction.changes();
+                            let changes: Vec<_> = edits
+                                .changes_iter()
+                                .map(|(from, to, text)| {
+                                    if from == to {
+                                        let pos = completion.map_pos(from, Assoc::Before);
+                                        (pos, pos, text)
+                                    } else {
+                                        let from = completion.map_pos(from, Assoc::After);
+                                        let to = completion.map_pos(to, Assoc::Before).max(from);
+                                        (from, to, text)
+                                    }
+                                })
+                                .collect();
+                            let transaction = Transaction::change(doc.text(), changes.into_iter());
                             doc.apply(&transaction, view.id);
                         }
+                    }
+                    if let Some((command, server_id)) = command {
+                        editor.execute_lsp_command(command, server_id);
                     }
                     // we could have just inserted a trigger char (like a `crate::` completion for rust
                     // so we want to retrigger immediately when accepting a completion.

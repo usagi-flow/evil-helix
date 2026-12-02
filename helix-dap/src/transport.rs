@@ -125,12 +125,14 @@ impl Transport {
 
         info!("[{}] <- DAP {}", id, msg);
 
-        // try parsing as output (server response) or call (server request)
-        let output: serde_json::Result<Payload> = serde_json::from_str(msg);
+        // NOTE: We avoid using `?` here, since it would return early on error
+        // and skip clearing `content`. By returning the result directly instead,
+        // we ensure `content.clear()` is always called.
+        let output = sonic_rs::from_slice(content).map_err(Into::into);
 
         content.clear();
 
-        Ok(output?)
+        output
     }
 
     async fn recv_server_error(
@@ -216,10 +218,8 @@ impl Transport {
                             request_seq
                         ),
                     }
-                    None => {
-                        warn!("Response to nonexistent request #{}", res.request_seq);
-                        client_tx.send(Payload::Response(res)).expect("Failed to send");
-                    }
+                    // The client only handles events and reverse requests.
+                    None => warn!("Response to nonexistent request #{}", res.request_seq),
                 }
 
                 Ok(())
@@ -279,6 +279,7 @@ impl Transport {
                             }
                         }
                     }
+                    break;
                 }
             }
         }

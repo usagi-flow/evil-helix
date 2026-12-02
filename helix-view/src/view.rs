@@ -13,18 +13,38 @@ use helix_core::{
     doc_formatter::TextFormat,
     text_annotations::TextAnnotations,
     visual_offset_from_anchor, visual_offset_from_block, Position, RopeSlice, Selection,
-    Transaction,
     VisualOffsetError::{PosAfterMaxRow, PosBeforeAnchorRow},
 };
 
-use std::{
-    collections::{HashMap, VecDeque},
-    fmt,
-};
+use std::{collections::VecDeque, fmt};
 
 const JUMP_LIST_CAPACITY: usize = 30;
 
-type Jump = (DocumentId, Selection);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Jump {
+    pub doc_id: DocumentId,
+    selection: Selection,
+    /// The history revision of the document `selection` belongs to.
+    revision: usize,
+}
+
+impl Jump {
+    /// Creates a jump to `selection` in the current text of `doc`, which must not have any
+    /// changes that weren't committed to its history.
+    pub fn new(doc: &Document, selection: Selection) -> Self {
+        debug_assert!(doc.changes().is_empty(), "uncommitted changes");
+        Self {
+            doc_id: doc.id(),
+            selection,
+            revision: doc.current_revision(),
+        }
+    }
+
+    /// The selection of the jump in the current text of `doc`.
+    pub fn selection(&self, doc: &Document) -> Selection {
+        doc.map_selection_from_revision(&self.selection, self.revision)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct JumpList {
@@ -56,11 +76,7 @@ impl JumpList {
         num_removed_from_front
     }
 
-    pub fn push(&mut self, jump: Jump) {
-        self.push_impl(jump);
-    }
-
-    pub fn forward(&mut self, count: usize) -> Option<&Jump> {
+    pub(crate) fn forward(&mut self, count: usize) -> Option<&Jump> {
         if self.current + count < self.jumps.len() {
             self.current += count;
             self.jumps.get(self.current)
@@ -70,50 +86,48 @@ impl JumpList {
     }
 
     // Taking view and doc to prevent unnecessary cloning when jump is not required.
-    pub fn backward(&mut self, view_id: ViewId, doc: &mut Document, count: usize) -> Option<&Jump> {
+    pub(crate) fn backward(
+        &mut self,
+        view_id: ViewId,
+        doc: &Document,
+        count: usize,
+    ) -> Option<&Jump> {
         if let Some(mut current) = self.current.checked_sub(count) {
             if self.current == self.jumps.len() {
-                let jump = (doc.id(), doc.selection(view_id).clone());
+                let jump = Jump::new(doc, doc.selection(view_id).clone());
                 let num_removed = self.push_impl(jump);
                 current = current.saturating_sub(num_removed);
             }
             self.current = current;
 
             // Avoid jumping to the current location.
-            let jump @ (doc_id, selection) = self.jumps.get(self.current)?;
-            if doc.id() == *doc_id && doc.selection(view_id) == selection {
+            let jump = self.jumps.get(self.current)?;
+            if doc.id() == jump.doc_id && doc.selection(view_id) == &jump.selection(doc) {
                 self.current = self.current.checked_sub(1)?;
-                self.jumps.get(self.current)
-            } else {
-                Some(jump)
             }
+            self.jumps.get(self.current)
         } else {
             None
         }
     }
 
     pub fn remove(&mut self, doc_id: &DocumentId) {
-        self.jumps.retain(|(other_id, _)| other_id != doc_id);
+        // Keep `current` pointing at the same jump.
+        let removed_before_current = self
+            .jumps
+            .iter()
+            .take(self.current)
+            .filter(|jump| jump.doc_id == *doc_id)
+            .count();
+        self.jumps.retain(|jump| jump.doc_id != *doc_id);
+        self.current = self
+            .current
+            .saturating_sub(removed_before_current)
+            .min(self.jumps.len());
     }
 
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Jump> {
         self.jumps.iter()
-    }
-
-    /// Applies a [`Transaction`] of changes to the jumplist.
-    /// This is necessary to ensure that changes to documents do not leave jump-list
-    /// selections pointing to parts of the text which no longer exist.
-    fn apply(&mut self, transaction: &Transaction, doc: &Document) {
-        let text = doc.text().slice(..);
-
-        for (doc_id, selection) in &mut self.jumps {
-            if doc.id() == *doc_id {
-                *selection = selection
-                    .clone()
-                    .map(transaction.changes())
-                    .ensure_invariants(text);
-            }
-        }
     }
 }
 
@@ -138,14 +152,10 @@ pub struct View {
     // two last modified docs which we need to manually keep track of
     pub last_modified_docs: [Option<DocumentId>; 2],
     /// used to store previous selections of tree-sitter objects
-    pub object_selections: Vec<Selection>,
+    /// (document_id, version)
+    pub object_selections: Vec<((DocumentId, i32), Selection)>,
     /// all gutter-related configuration settings, used primarily for gutter rendering
     pub gutters: GutterConfig,
-    /// A mapping between documents and the last history revision the view was updated at.
-    /// Changes between documents and views are synced lazily when switching windows. This
-    /// mapping keeps track of the last applied history revision so that only new changes
-    /// are applied.
-    doc_revisions: HashMap<DocumentId, usize>,
     // HACKS: there should really only be a global diagnostics handler (the
     // non-focused views should just not have different handling for the cursor
     // line). For that we would need accces to editor everywhere (we want to use
@@ -172,12 +182,15 @@ impl View {
             id: ViewId::default(),
             doc,
             area: Rect::default(), // will get calculated upon inserting into tree
-            jumps: JumpList::new((doc, Selection::point(0))), // TODO: use actual sel
+            jumps: JumpList::new(Jump {
+                doc_id: doc,
+                selection: Selection::point(0),
+                revision: 0,
+            }), // TODO: use actual sel
             docs_access_history: Vec::new(),
             last_modified_docs: [None, None],
             object_selections: Vec::new(),
             gutters,
-            doc_revisions: HashMap::new(),
             diagnostics_handler: DiagnosticsHandler::new(),
         }
     }
@@ -654,34 +667,18 @@ impl View {
     //     }
     // }
 
-    /// Applies a [`Transaction`] to the view.
-    pub fn apply(&mut self, transaction: &Transaction, doc: &mut Document) {
-        self.jumps.apply(transaction, doc);
-        self.doc_revisions
-            .insert(doc.id(), doc.get_current_revision());
+    /// Adds the current selection of `doc` to the jumplist. Pending changes are committed to
+    /// the document's history first since a jump refers to a history revision.
+    pub fn push_jump(&mut self, doc: &mut Document) {
+        doc.append_changes_to_history(self);
+        let jump = Jump::new(doc, doc.selection(self.id).clone());
+        self.jumps.push_impl(jump);
     }
 
-    pub fn sync_changes(&mut self, doc: &mut Document) {
-        let latest_revision = doc.get_current_revision();
-        let current_revision = *self
-            .doc_revisions
-            .entry(doc.id())
-            .or_insert(latest_revision);
-
-        if current_revision == latest_revision {
-            return;
-        }
-
-        log::debug!(
-            "Syncing view {:?} between {} and {}",
-            self.id,
-            current_revision,
-            latest_revision
-        );
-
-        if let Some(transaction) = doc.history.get_mut().changes_since(current_revision) {
-            self.apply(&transaction, doc);
-        }
+    /// Like [`View::push_jump`] but for a selection other than the current one.
+    pub fn push_jump_to(&mut self, doc: &mut Document, selection: Selection) {
+        doc.append_changes_to_history(self);
+        self.jumps.push_impl(Jump::new(doc, selection));
     }
 }
 
@@ -691,7 +688,7 @@ mod tests {
 
     use super::*;
     use arc_swap::ArcSwap;
-    use helix_core::{syntax, Rope};
+    use helix_core::{syntax, Rope, Transaction};
 
     // 1 diagnostic + 1 spacer + 3 linenr (< 1000 lines) + 1 spacer + 1 diff
     const DEFAULT_GUTTER_OFFSET: u16 = 7;
@@ -1091,5 +1088,96 @@ mod tests {
             ),
             Some(7)
         );
+    }
+
+    fn jump(doc_id: DocumentId, pos: usize) -> Jump {
+        Jump {
+            doc_id,
+            selection: Selection::point(pos),
+            revision: 0,
+        }
+    }
+
+    #[test]
+    fn jumplist_remove_adjusts_current() {
+        let doc_a = DocumentId::new(1);
+        let doc_b = DocumentId::new(2);
+
+        let entries = |jumps: &JumpList| -> Vec<DocumentId> {
+            jumps.iter().map(|jump| jump.doc_id).collect()
+        };
+        let make = |current: usize| -> JumpList {
+            let mut jumps = JumpList::new(jump(doc_a, 0));
+            jumps.jumps = [
+                jump(doc_a, 0),
+                jump(doc_b, 1),
+                jump(doc_a, 2),
+                jump(doc_b, 3),
+                jump(doc_a, 4),
+            ]
+            .into_iter()
+            .collect();
+            jumps.current = current;
+            jumps
+        };
+
+        let mut jumps = make(3);
+        jumps.remove(&doc_a);
+        assert_eq!(entries(&jumps), vec![doc_b, doc_b]);
+        assert_eq!(jumps.current, 1);
+        assert_eq!(jumps.iter().nth(jumps.current), Some(&jump(doc_b, 3)));
+
+        let mut jumps = make(5);
+        jumps.remove(&doc_a);
+        assert_eq!(jumps.current, 2);
+
+        let mut jumps = make(3);
+        jumps.remove(&doc_a);
+        jumps.remove(&doc_b);
+        assert_eq!(jumps.current, 0);
+
+        let mut jumps = make(0);
+        jumps.remove(&doc_a);
+        assert_eq!(jumps.current, 0);
+        assert_eq!(entries(&jumps), vec![doc_b, doc_b]);
+    }
+
+    #[test]
+    fn jumps_follow_document_changes() {
+        let config = Arc::new(ArcSwap::new(Arc::new(Config::default())));
+        let loader = Arc::new(ArcSwap::from_pointee(syntax::Loader::default()));
+        let mut doc = Document::from(Rope::from_str("ab"), None, config, loader);
+        let mut view1 = View::new(doc.id(), GutterConfig::default());
+        let mut view2 = View::new(doc.id(), GutterConfig::default());
+        doc.ensure_view_init(view1.id);
+        doc.ensure_view_init(view2.id);
+
+        view1.push_jump_to(&mut doc, Selection::point(2));
+        let jump_pos = |view: &View, doc: &Document| {
+            view.jumps
+                .iter()
+                .next_back()
+                .unwrap()
+                .selection(doc)
+                .primary()
+                .head
+        };
+
+        // Edits through another view.
+        let insert = |doc: &Document, text: &str| {
+            Transaction::change(doc.text(), std::iter::once((0, 0, Some(text.into()))))
+        };
+        doc.apply(&insert(&doc, "XXXX"), view2.id);
+        doc.append_changes_to_history(&mut view2);
+        assert_eq!(jump_pos(&view1, &doc), 6);
+
+        // Changes that are not committed yet.
+        doc.apply(&insert(&doc, "YY"), view2.id);
+        assert_eq!(jump_pos(&view1, &doc), 8);
+
+        // Undo.
+        doc.append_changes_to_history(&mut view2);
+        doc.undo(&mut view2);
+        assert_eq!(jump_pos(&view1, &doc), 6);
     }
 }

@@ -67,6 +67,7 @@ impl LspCompletionItem {
     }
 }
 
+#[allow(clippy::large_enum_variant)] // TODO: In a separate PR attempt the `Box<LspCompletionItem>` pattern.
 #[derive(Debug, PartialEq, Clone)]
 pub enum CompletionItem {
     Lsp(LspCompletionItem),
@@ -106,7 +107,7 @@ impl CompletionItem {
         match self {
             CompletionItem::Lsp(item) => item.provider_priority,
             // sorting path completions after LSP for now
-            CompletionItem::Other(_) => 1,
+            CompletionItem::Other(_) => i8::MAX,
         }
     }
 

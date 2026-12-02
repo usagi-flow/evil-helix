@@ -3,7 +3,7 @@ use std::fmt::Display;
 use crate::{
     graphemes::next_grapheme_boundary,
     match_brackets::{
-        find_matching_bracket, find_matching_bracket_fuzzy, get_pair, is_close_bracket,
+        self, find_matching_bracket, find_matching_bracket_fuzzy, get_pair, is_close_bracket,
         is_open_bracket,
     },
     movement::Direction,
@@ -62,6 +62,7 @@ fn find_nth_closest_pairs_ts(
     let mut closing = range.to();
 
     while skip > 0 {
+        let start = closing;
         closing = find_matching_bracket_fuzzy(syntax, text, closing).ok_or(Error::PairNotFound)?;
         opening = find_matching_bracket(syntax, text, closing).ok_or(Error::PairNotFound)?;
         // If we're already on a closing bracket "find_matching_bracket_fuzzy" will return
@@ -78,6 +79,12 @@ fn find_nth_closest_pairs_ts(
             if skip != 0 {
                 closing = next_grapheme_boundary(text, closing);
             }
+        }
+
+        // A matched pair can lie before the search position, so stop when the search doesn't
+        // move forward, or this loops forever.
+        if skip != 0 && closing <= start {
+            return Err(Error::PairNotFound);
         }
     }
 
@@ -96,11 +103,8 @@ fn find_nth_closest_pairs_plain(
 ) -> Result<(usize, usize)> {
     let mut stack = Vec::with_capacity(2);
     let pos = range.from();
-    let mut close_pos = pos.saturating_sub(1);
 
-    for ch in text.chars_at(pos) {
-        close_pos += 1;
-
+    for (close_pos, ch) in (pos..).zip(text.chars_at(pos)) {
         if is_open_bracket(ch) {
             // Track open pairs encountered so that we can step over
             // the corresponding close pairs that will come up further
@@ -158,6 +162,7 @@ fn find_nth_closest_pairs_plain(
 /// or opening pair. `n` will skip n - 1 pairs (eg. n=2 will discard (only)
 /// the first pair found and keep looking)
 pub fn find_nth_pairs_pos(
+    syntax: Option<&Syntax>,
     text: RopeSlice,
     ch: char,
     range: Range,
@@ -175,15 +180,30 @@ pub fn find_nth_pairs_pos(
 
     let (open, close) = if open == close {
         if Some(open) == text.get_char(pos) {
-            // Cursor is directly on match char. We return no match
-            // because there's no way to know which side of the char
-            // we should be searching on.
-            return Err(Error::CursorOnAmbiguousPair);
+            // Cursor is directly on match character for which the opening and closing pairs are the same. For instance: ", ', `
+            //
+            // This is potentially ambiguous, because there's no way to know which side of the char we should be searching on.
+            syntax
+                .map_or_else(
+                    || match_brackets::find_matching_bracket_plaintext(text.slice(..), pos),
+                    |syntax| {
+                        match_brackets::find_matching_bracket_fuzzy(syntax, text.slice(..), pos)
+                    },
+                )
+                .map(|matching_pair_pos| {
+                    if matching_pair_pos > pos {
+                        (Some(pos), Some(matching_pair_pos))
+                    } else {
+                        (Some(matching_pair_pos), Some(pos))
+                    }
+                })
+                .ok_or(Error::CursorOnAmbiguousPair)?
+        } else {
+            (
+                search::find_nth_char(n, text, open, pos, Direction::Backward),
+                search::find_nth_char(n, text, close, pos, Direction::Forward),
+            )
         }
-        (
-            search::find_nth_prev(text, open, pos, n),
-            search::find_nth_next(text, close, pos, n),
-        )
     } else {
         (
             find_nth_open_pair(text, open, close, pos, n),
@@ -214,11 +234,13 @@ fn find_nth_open_pair(
     // Adjusts pos for the first iteration, and handles the case of the
     // cursor being *on* the close character which will get falsely stepped over
     // if not skipped here
-    if chars.prev()? == open {
-        return Some(pos);
-    }
+    let count = if chars.prev()? == open {
+        n.saturating_sub(1)
+    } else {
+        n
+    };
 
-    for _ in 0..n {
+    for _ in 0..count {
         let mut step_over: usize = 0;
 
         loop {
@@ -254,11 +276,13 @@ fn find_nth_close_pair(
 
     let mut chars = text.chars_at(pos);
 
-    if chars.next()? == close {
-        return Some(pos);
-    }
+    let count = if chars.next()? == close {
+        n.saturating_sub(1)
+    } else {
+        n
+    };
 
-    for _ in 0..n {
+    for _ in 0..count {
         let mut step_over: usize = 0;
 
         loop {
@@ -298,7 +322,7 @@ pub fn get_surround_pos(
     for &range in selection {
         let (open_pos, close_pos) = {
             let range_raw = match ch {
-                Some(ch) => find_nth_pairs_pos(text, ch, range, skip)?,
+                Some(ch) => find_nth_pairs_pos(syntax, text, ch, range, skip)?,
                 None => find_nth_closest_pairs_pos(syntax, text, range, skip)?,
             };
             let range = Range::new(range_raw.0, range_raw.1);
@@ -382,6 +406,18 @@ mod test {
     }
 
     #[test]
+    fn test_find_nth_pairs_pos_counted_from_delimiter() {
+        let doc = Rope::from("((x))\n");
+        for pos in 1..=3 {
+            assert_eq!(
+                find_nth_pairs_pos(None, doc.slice(..), '(', Range::new(pos, pos + 1), 2),
+                Ok((0, 4)),
+                "cursor at {pos}"
+            );
+        }
+    }
+
+    #[test]
     fn test_find_nth_pairs_pos_quote_success() {
         #[rustfmt::skip]
         let (doc, selection, expectations) =
@@ -392,7 +428,7 @@ mod test {
 
         assert_eq!(2, expectations.len());
         assert_eq!(
-            find_nth_pairs_pos(doc.slice(..), '\'', selection.primary(), 1)
+            find_nth_pairs_pos(None, doc.slice(..), '\'', selection.primary(), 1)
                 .expect("find should succeed"),
             (expectations[0], expectations[1])
         )
@@ -409,7 +445,7 @@ mod test {
 
         assert_eq!(2, expectations.len());
         assert_eq!(
-            find_nth_pairs_pos(doc.slice(..), '\'', selection.primary(), 2)
+            find_nth_pairs_pos(None, doc.slice(..), '\'', selection.primary(), 2)
                 .expect("find should succeed"),
             (expectations[0], expectations[1])
         )
@@ -425,7 +461,7 @@ mod test {
             );
 
         assert_eq!(
-            find_nth_pairs_pos(doc.slice(..), '\'', selection.primary(), 1),
+            find_nth_pairs_pos(None, doc.slice(..), '\'', selection.primary(), 1),
             Err(Error::CursorOnAmbiguousPair)
         )
     }
@@ -441,6 +477,15 @@ mod test {
 
         assert_eq!(
             find_nth_closest_pairs_pos(None, doc.slice(..), selection.primary(), 1),
+            Err(Error::PairNotFound)
+        )
+    }
+
+    #[test]
+    fn test_find_nth_closest_pairs_pos_stray_close_at_doc_start() {
+        let doc = Rope::from(")(\n");
+        assert_eq!(
+            find_nth_closest_pairs_pos(None, doc.slice(..), Range::new(0, 1), 1),
             Err(Error::PairNotFound)
         )
     }

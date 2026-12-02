@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use helix_core::chars::char_is_word;
 use helix_core::completion::CompletionProvider;
 use helix_core::syntax::config::LanguageServerFeature;
+use helix_core::{Rope, Selection, Transaction};
 use helix_event::{register_hook, TaskHandle};
 use helix_lsp::lsp;
 use helix_stdx::rope::RopeSliceExt;
@@ -30,18 +31,52 @@ mod item;
 mod path;
 mod request;
 mod resolve;
+mod word;
 
 async fn handle_response(
     requests: &mut JoinSet<CompletionResponse>,
     is_incomplete: bool,
 ) -> Option<CompletionResponse> {
     loop {
-        let response = requests.join_next().await?.unwrap();
+        let response = match requests.join_next().await? {
+            Ok(response) => response,
+            Err(err) => {
+                log::error!("completion provider failed: {err}");
+                continue;
+            }
+        };
         if !is_incomplete && !response.context.is_incomplete && response.items.is_empty() {
             continue;
         }
         return Some(response);
     }
+}
+
+/// Builds a transaction that replaces the `replace_len` chars before each cursor with `new_text`.
+///
+/// The prefix is computed at the primary cursor, so only cursors preceded by the same `prefix`
+/// are completed. Spans that overlap an earlier one are skipped.
+fn local_completion_transaction(
+    doc: &Rope,
+    selection: &Selection,
+    prefix: &str,
+    replace_len: usize,
+    new_text: &str,
+) -> Transaction {
+    let text = doc.slice(..);
+    let prefix_len = prefix.chars().count();
+    let mut last_end = 0;
+    let changes = selection.iter().filter_map(|range| {
+        let cursor = range.cursor(text);
+        let start = cursor.checked_sub(prefix_len)?;
+        let replace_start = cursor - replace_len.min(prefix_len);
+        if text.slice(start..cursor) != prefix || replace_start < last_end {
+            return None;
+        }
+        last_end = cursor;
+        Some((replace_start, cursor, Some(new_text.into())))
+    });
+    Transaction::change(doc, changes)
 }
 
 async fn replace_completions(
@@ -82,7 +117,7 @@ async fn replace_completions(
 fn show_completion(
     editor: &mut Editor,
     compositor: &mut Compositor,
-    items: Vec<CompletionItem>,
+    mut items: Vec<CompletionItem>,
     context: HashMap<CompletionProvider, ResponseContext>,
     trigger: Trigger,
 ) {
@@ -101,6 +136,7 @@ fn show_completion(
     if ui.completion.is_some() {
         return;
     }
+    word::retain_valid_completions(trigger, doc, view.id, &mut items);
     editor.handlers.completions.active_completions = context;
 
     let completion_area = ui.set_completion(editor, items, trigger.pos, size);
@@ -202,8 +238,7 @@ fn completion_post_command_hook(
         if cx.editor.last_completion.is_some() {
             match command {
                 MappableCommand::Static {
-                    name: "delete_word_forward" | "delete_char_forward" | "completion",
-                    ..
+                    name: "completion", ..
                 } => (),
                 MappableCommand::Static {
                     name: "delete_char_backward",

@@ -35,7 +35,7 @@ impl Snippet {
             elements: Vec::new(),
             tabstops: Vec::new(),
         };
-        res.elements = res.elaborate(elements, None).into();
+        res.elements = res.elaborate(elements, &[]).into();
         res.fixup_tabstops();
         res.ensure_last_tabstop();
         res.renumber_tabstops();
@@ -116,19 +116,31 @@ impl Snippet {
         })
     }
 
+    /// `ancestors` lists the tabstops this placeholder is nested in, outermost first.
     fn elaborate(
         &mut self,
         default: Vec<parser::SnippetElement>,
-        parent: Option<TabstopIdx>,
+        ancestors: &[TabstopIdx],
     ) -> Box<[SnippetElement]> {
+        let parent = ancestors.last().copied();
         default
             .into_iter()
+            // A tabstop nested in its own placeholder (`${1:${1:x}}`) would be its own ancestor,
+            // which makes rendering and tabstop activation loop forever.
+            .filter(|val| match val {
+                parser::SnippetElement::Tabstop { tabstop, .. }
+                | parser::SnippetElement::Placeholder { tabstop, .. }
+                | parser::SnippetElement::Choice { tabstop, .. } => {
+                    !ancestors.contains(&TabstopIdx::elaborate(*tabstop))
+                }
+                _ => true,
+            })
             .map(|val| match val {
                 parser::SnippetElement::Tabstop {
                     tabstop,
                     transform: None,
                 } => SnippetElement::Tabstop {
-                    idx: self.elaborate_placeholder(tabstop, parent, Vec::new()),
+                    idx: self.elaborate_placeholder(tabstop, ancestors, Vec::new()),
                 },
                 parser::SnippetElement::Tabstop {
                     tabstop,
@@ -137,7 +149,7 @@ impl Snippet {
                     idx: self.elaborate_transform(tabstop, parent, transform),
                 },
                 parser::SnippetElement::Placeholder { tabstop, value } => SnippetElement::Tabstop {
-                    idx: self.elaborate_placeholder(tabstop, parent, value),
+                    idx: self.elaborate_placeholder(tabstop, ancestors, value),
                 },
                 parser::SnippetElement::Choice { tabstop, choices } => SnippetElement::Tabstop {
                     idx: self.elaborate_choice(tabstop, parent, choices),
@@ -148,7 +160,7 @@ impl Snippet {
                     transform,
                 } => SnippetElement::Variable {
                     name,
-                    default: default.map(|default| self.elaborate(default, parent)),
+                    default: default.map(|default| self.elaborate(default, ancestors)),
                     // TODO: error for invalid transforms
                     transform: transform.and_then(Transform::new).map(Box::new),
                 },
@@ -177,7 +189,7 @@ impl Snippet {
     fn elaborate_placeholder(
         &mut self,
         idx: usize,
-        parent: Option<TabstopIdx>,
+        ancestors: &[TabstopIdx],
         mut default: Vec<parser::SnippetElement>,
     ) -> TabstopIdx {
         let idx = TabstopIdx::elaborate(idx);
@@ -188,10 +200,19 @@ impl Snippet {
                 The `$0` tabstop signifies the final cursor position and should not include placeholder text.");
             default.clear();
         }
-        let default = self.elaborate(default, Some(idx));
+        // When a tabstop repeats (`${1:a} ${1:b}`), only the first placeholder's text is
+        // used, so drop the default of later ones.
+        if self
+            .tabstops
+            .iter()
+            .any(|tabstop| tabstop.idx == idx && !tabstop.kind.is_empty())
+        {
+            default.clear();
+        }
+        let default = self.elaborate(default, &[ancestors, &[idx]].concat());
         self.tabstops.push(Tabstop {
             idx,
-            parent,
+            parent: ancestors.last().copied(),
             kind: TabstopKind::Placeholder {
                 default: default.into(),
             },
@@ -261,7 +282,11 @@ pub enum TabstopKind {
 
 impl TabstopKind {
     pub fn is_empty(&self) -> bool {
-        matches!(self, TabstopKind::Empty)
+        match self {
+            TabstopKind::Empty => true,
+            TabstopKind::Placeholder { default } => default.is_empty(),
+            _ => false,
+        }
     }
 }
 
@@ -323,13 +348,10 @@ impl Transform {
 
     pub fn apply(&self, mut doc: RopeSlice<'_>, range: Range) -> Tendril {
         let mut buf = Tendril::new();
-        let it = self
-            .regex
-            .captures_iter(doc.regex_input_at(range))
-            .enumerate();
+        let it = self.regex.captures_iter(doc.regex_input_at(range));
         doc = doc.slice(range);
         let mut last_match = 0;
-        for (_, cap) in it {
+        for cap in it {
             // unwrap on 0 is OK because captures only reports matches
             let m = cap.get_group(0).unwrap();
             buf.extend(doc.byte_slice(last_match..m.start).chunks());
@@ -361,7 +383,7 @@ impl Transform {
                         }
                     }
                     FormatItem::Conditional(i, ref if_, ref else_) => {
-                        if cap.get_group(i).map_or(true, |mat| mat.is_empty()) {
+                        if cap.get_group(i).is_none_or(|mat| mat.is_empty()) {
                             buf.push_str(else_)
                         } else {
                             buf.push_str(if_)

@@ -16,7 +16,7 @@ use helix_event::TaskController;
 use helix_lsp::util::lsp_pos_to_pos;
 use helix_stdx::faccess::{copy_metadata, readonly};
 use helix_vcs::{DiffHandle, DiffProviderRegistry};
-use once_cell::sync::OnceCell;
+use std::sync::OnceLock;
 use thiserror;
 
 use ::parking_lot::Mutex;
@@ -24,7 +24,7 @@ use serde::de::{self, Deserialize, Deserializer};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::future::Future;
 use std::io;
@@ -150,15 +150,26 @@ pub struct Document {
     ///
     /// To know if they're up-to-date, check the `id` field in `DocumentInlayHints`.
     pub(crate) inlay_hints: HashMap<ViewId, DocumentInlayHints>,
+    /// Jump label overlays for each view.
     pub(crate) jump_labels: HashMap<ViewId, Vec<Overlay>>,
+    /// LSP document highlights for each view, stored as char ranges.
+    pub(crate) document_highlights: HashMap<ViewId, DocumentHighlights>,
+    /// LSP code action hints for each view.
+    pub(crate) code_action_hints: HashSet<ViewId>,
     /// Set to `true` when the document is updated, reset to `false` on the next inlay hints
     /// update from the LSP
     pub inlay_hints_oudated: bool,
 
     path: Option<PathBuf>,
-    relative_path: OnceCell<Option<PathBuf>>,
+    relative_path: OnceLock<Option<PathBuf>>,
+    /// Lazily-computed workspace root for this document (the ancestor that contains a `.git` /
+    /// `.svn` / `.jj` / `.helix`). Avoids per-call `find_workspace_in` ancestor walks for hot
+    /// consumers like the statusline trust indicator, LSP launch, and DAP launch. Taken in
+    /// `set_path` so save-as recomputes.
+    workspace_root: OnceLock<PathBuf>,
     encoding: &'static encoding::Encoding,
     has_bom: bool,
+    lossy_decode: bool,
 
     pub restore_cursor: bool,
 
@@ -205,13 +216,23 @@ pub struct Document {
 
     pub readonly: bool,
 
+    pub previous_diagnostic_ids: HashMap<LanguageServerId, String>,
+
     modeline: Modeline,
 
     /// Annotations for LSP document color swatches
     pub color_swatches: Option<DocumentColorSwatches>,
+    /// Cached LSP document links for navigation (e.g. goto_file).
+    pub document_links: Vec<DocumentLink>,
     // NOTE: ideally this would live on the handler for color swatches. This is blocked on a
     // large refactor that would make `&mut Editor` available on the `DocumentDidChange` event.
     pub color_swatch_controller: TaskController,
+    /// Per-view task controllers for canceling in-flight document highlight requests.
+    pub document_highlight_controllers: HashMap<ViewId, TaskController>,
+    /// Per-view task controllers for canceling in-flight code action requests.
+    pub code_action_controllers: HashMap<ViewId, TaskController>,
+    pub pull_diagnostic_controller: TaskController,
+    pub document_link_controller: TaskController,
 
     // NOTE: this field should eventually go away - we should use the Editor's syn_loader instead
     // of storing a copy on every doc. Then we can remove the surrounding `Arc` and use the
@@ -224,6 +245,21 @@ pub struct DocumentColorSwatches {
     pub color_swatches: Vec<InlineAnnotation>,
     pub colors: Vec<syntax::Highlight>,
     pub color_swatches_padding: Vec<InlineAnnotation>,
+}
+
+/// Highlight ranges returned by LSP `textDocument/documentHighlight` for a view.
+#[derive(Debug, Clone, Default)]
+pub struct DocumentHighlights {
+    pub ranges: Vec<std::ops::Range<usize>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DocumentLink {
+    /// Character offsets in the document for the link range.
+    pub start: usize,
+    pub end: usize,
+    pub link: lsp::DocumentLink,
+    pub language_server_id: LanguageServerId,
 }
 
 /// Inlay hints for a single `(Document, View)` combo.
@@ -360,9 +396,9 @@ impl Encoder {
         src: &str,
         dst: &mut [u8],
         is_empty: bool,
-    ) -> (encoding::CoderResult, usize, usize) {
+    ) -> (encoding::EncoderResult, usize, usize) {
         if src.is_empty() {
-            return (encoding::CoderResult::InputEmpty, 0, 0);
+            return (encoding::EncoderResult::InputEmpty, 0, 0);
         }
         let mut write_to_buf = |convert: fn(u16) -> [u8; 2]| {
             let to_write = src.char_indices().map(|(indice, char)| {
@@ -382,7 +418,7 @@ impl Encoder {
                 let character_size = utf16_bytes.len();
 
                 if dst.len() <= (total_written + character_size) {
-                    return (encoding::CoderResult::OutputFull, indice, total_written);
+                    return (encoding::EncoderResult::OutputFull, indice, total_written);
                 }
 
                 for character in utf16_bytes {
@@ -391,16 +427,18 @@ impl Encoder {
                 }
             }
 
-            (encoding::CoderResult::InputEmpty, src.len(), total_written)
+            (
+                encoding::EncoderResult::InputEmpty,
+                src.len(),
+                total_written,
+            )
         };
 
         match self {
             Self::Utf16Be => write_to_buf(u16::to_be_bytes),
             Self::Utf16Le => write_to_buf(u16::to_le_bytes),
             Self::EncodingRs(encoder) => {
-                let (code_result, read, written, ..) = encoder.encode_from_utf8(src, dst, is_empty);
-
-                (code_result, read, written)
+                encoder.encode_from_utf8_without_replacement(src, dst, is_empty)
             }
         }
     }
@@ -430,12 +468,21 @@ fn apply_bom(encoding: &'static encoding::Encoding, buf: &mut [u8; BUF_SIZE]) ->
 // its sibling function, `to_writer()`.
 //
 /// Decodes a stream of bytes into UTF-8, returning a `Rope` and the
-/// encoding it was decoded as with BOM information. The optional `encoding`
-/// parameter can be used to override encoding auto-detection.
+/// encoding it was decoded as with BOM information, and whether any bytes were invalid (and
+/// replaced with U+FFFD). The optional `encoding` parameter can be used to override encoding
+/// auto-detection.
 pub fn from_reader<R: std::io::Read + ?Sized>(
     reader: &mut R,
     encoding: Option<&'static Encoding>,
-) -> Result<(Rope, &'static Encoding, bool), io::Error> {
+) -> Result<(Rope, &'static Encoding, bool, bool), io::Error> {
+    if encoding.is_none() {
+        // Detect from the whole file, not just the first chunk.
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        let encoding = detect_encoding(&bytes, true);
+        return from_reader(&mut bytes.as_slice(), Some(encoding));
+    }
+
     // These two buffers are 8192 bytes in size each and are used as
     // intermediaries during the decoding process. Text read into `buf`
     // from `reader` is decoded into `buf_out` as UTF-8. Once either
@@ -467,6 +514,7 @@ pub fn from_reader<R: std::io::Read + ?Sized>(
     // contain valid UTF-8.
     let buf_str = unsafe { std::str::from_utf8_unchecked_mut(&mut buf_out[..]) };
     let mut total_written = 0usize;
+    let mut lossy = false;
     loop {
         let mut total_read = 0usize;
 
@@ -475,7 +523,7 @@ pub fn from_reader<R: std::io::Read + ?Sized>(
         // which would happen in cases where the output buffer is filled to
         // capacity.
         loop {
-            let (result, read, written, ..) = decoder.decode_to_str(
+            let (result, read, written, replaced) = decoder.decode_to_str(
                 &slice[total_read..],
                 &mut buf_str[total_written..],
                 is_empty,
@@ -487,6 +535,7 @@ pub fn from_reader<R: std::io::Read + ?Sized>(
             // the data inside the output buffer would be overwritten.
             total_read += read;
             total_written += written;
+            lossy |= replaced;
             match result {
                 encoding::CoderResult::InputEmpty => {
                     debug_assert_eq!(slice.len(), total_read);
@@ -516,7 +565,7 @@ pub fn from_reader<R: std::io::Read + ?Sized>(
         is_empty = read == 0;
     }
     let rope = builder.finish();
-    Ok((rope, encoding, has_bom))
+    Ok((rope, encoding, has_bom, lossy))
 }
 
 pub fn read_to_string<R: std::io::Read + ?Sized>(
@@ -580,26 +629,37 @@ fn read_and_detect_encoding<R: std::io::Read + ?Sized>(
     buf: &mut [u8],
 ) -> Result<(&'static Encoding, bool, encoding::Decoder, usize), io::Error> {
     let read = reader.read(buf)?;
-    let is_empty = read == 0;
-    let (encoding, has_bom) = encoding
-        .map(|encoding| (encoding, false))
-        .or_else(|| encoding::Encoding::for_bom(buf).map(|(encoding, _bom_size)| (encoding, true)))
-        .unwrap_or_else(|| {
-            let mut encoding_detector = chardetng::EncodingDetector::new();
-            encoding_detector.feed(buf, is_empty);
-            (encoding_detector.guess(None, true), false)
-        });
-    let decoder = encoding.new_decoder();
+    let buf = &buf[..read];
+    let encoding = encoding.unwrap_or_else(|| detect_encoding(buf, read == 0));
+    // Only strip a BOM that matches the encoding.
+    let has_bom = Encoding::for_bom(buf).is_some_and(|(bom, _)| bom == encoding);
+    let decoder = if has_bom {
+        encoding.new_decoder_with_bom_removal()
+    } else {
+        encoding.new_decoder_without_bom_handling()
+    };
 
     Ok((encoding, has_bom, decoder, read))
+}
+
+fn detect_encoding(buf: &[u8], last: bool) -> &'static Encoding {
+    Encoding::for_bom(buf).map_or_else(
+        || {
+            let mut encoding_detector =
+                chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Allow);
+            encoding_detector.feed(buf, last);
+            encoding_detector.guess(None, chardetng::Utf8Detection::Allow)
+        },
+        |(encoding, _bom_size)| encoding,
+    )
 }
 
 // The documentation and implementation of this function should be up-to-date with
 // its sibling function, `from_reader()`.
 //
 /// Encodes the text inside `rope` into the given `encoding` and writes the
-/// encoded output into `writer.` As a `Rope` can only contain valid UTF-8,
-/// replacement characters may appear in the encoded text.
+/// encoded output into `writer.` Fails on a character the encoding can't represent,
+/// possibly after writing part of the output.
 pub async fn to_writer<'a, W: tokio::io::AsyncWriteExt + Unpin + ?Sized>(
     writer: &'a mut W,
     encoding_with_bom_info: (&'static Encoding, bool),
@@ -646,15 +706,22 @@ pub async fn to_writer<'a, W: tokio::io::AsyncWriteExt + Unpin + ?Sized>(
             total_read += read;
             total_written += written;
             match result {
-                encoding::CoderResult::InputEmpty => {
+                encoding::EncoderResult::InputEmpty => {
                     debug_assert_eq!(chunk.len(), total_read);
                     debug_assert!(buf.len() >= total_written);
                     break;
                 }
-                encoding::CoderResult::OutputFull => {
+                encoding::EncoderResult::OutputFull => {
                     debug_assert!(chunk.len() > total_read);
                     writer.write_all(&buf[..total_written]).await?;
                     total_written = 0;
+                }
+                encoding::EncoderResult::Unmappable(c) => {
+                    bail!(
+                        "{c:?} (U+{:04X}) can't be encoded as {}",
+                        c as u32,
+                        encoding.name()
+                    );
                 }
             }
         }
@@ -680,7 +747,7 @@ where
 }
 
 use helix_lsp::{lsp, Client, LanguageServerId, LanguageServerName};
-use url::Url;
+use helix_stdx::Url;
 
 impl Document {
     pub fn from(
@@ -699,9 +766,11 @@ impl Document {
             id: DocumentId::default(),
             active_snippet: None,
             path: None,
-            relative_path: OnceCell::new(),
+            relative_path: OnceLock::new(),
+            workspace_root: OnceLock::new(),
             encoding,
             has_bom,
+            lossy_decode: false,
             text,
             selections: HashMap::default(),
             inlay_hints: HashMap::default(),
@@ -729,10 +798,18 @@ impl Document {
             focused_at: std::time::Instant::now(),
             readonly: false,
             jump_labels: HashMap::new(),
+            document_highlights: HashMap::new(),
+            code_action_hints: HashSet::new(),
             modeline,
             color_swatches: None,
+            document_links: Vec::new(),
             color_swatch_controller: TaskController::new(),
+            document_highlight_controllers: HashMap::new(),
+            code_action_controllers: HashMap::new(),
             syn_loader,
+            previous_diagnostic_ids: HashMap::new(),
+            pull_diagnostic_controller: TaskController::new(),
+            document_link_controller: TaskController::new(),
         }
     }
 
@@ -768,7 +845,7 @@ impl Document {
         encoding = encoding.or(editor_config.encoding);
 
         // Open the file if it exists, otherwise assume it is a new file (and thus empty).
-        let (rope, encoding, has_bom) = if path.exists() {
+        let (rope, encoding, has_bom, lossy_decode) = if path.exists() {
             let mut file = std::fs::File::open(path)?;
             from_reader(&mut file, encoding)?
         } else {
@@ -776,11 +853,12 @@ impl Document {
                 .line_ending
                 .unwrap_or_else(|| config.load().default_line_ending.into());
             let encoding = encoding.unwrap_or(encoding::UTF_8);
-            (Rope::from(line_ending.as_str()), encoding, false)
+            (Rope::from(line_ending.as_str()), encoding, false, false)
         };
 
         let loader = syn_loader.load();
         let mut doc = Self::from(rope, Some((encoding, has_bom)), config, syn_loader);
+        doc.lossy_decode = lossy_decode;
 
         // set the path and try detecting the language
         doc.set_path(Some(path));
@@ -801,7 +879,7 @@ impl Document {
         editor: &Editor,
     ) -> Option<BoxFuture<'static, Result<Transaction, FormatterError>>> {
         if self.language_config()?.auto_format {
-            self.format(editor)
+            self.format_with(editor, false)
         } else {
             None
         }
@@ -814,6 +892,16 @@ impl Document {
     pub fn format(
         &self,
         editor: &Editor,
+    ) -> Option<BoxFuture<'static, Result<Transaction, FormatterError>>> {
+        self.format_with(editor, true)
+    }
+
+    /// Like [`Document::format`], but without a formatter the document is only re-indented if
+    /// `reindent` is set. Formatting on save doesn't re-indent.
+    fn format_with(
+        &self,
+        editor: &Editor,
+        reindent: bool,
     ) -> Option<BoxFuture<'static, Result<Transaction, FormatterError>>> {
         if let Some((fmt_cmd, fmt_args)) = self
             .language_config()
@@ -904,36 +992,55 @@ impl Document {
         };
 
         let text = self.text.clone();
-        // finds first language server that supports formatting and then formats
-        let language_server = self
+        if let Some(language_server) = self
             .language_servers_with_feature(LanguageServerFeature::Format)
-            .next()?;
-        let offset_encoding = language_server.offset_encoding();
-        let request = language_server.text_document_formatting(
-            self.identifier(),
-            lsp::FormattingOptions {
-                tab_size: self.tab_width() as u32,
-                insert_spaces: matches!(self.indent_style, IndentStyle::Spaces(_)),
-                ..Default::default()
-            },
-            None,
-        )?;
+            .next()
+        {
+            let offset_encoding = language_server.offset_encoding();
+            if let Some(request) = language_server.text_document_formatting(
+                self.identifier(),
+                lsp::FormattingOptions {
+                    tab_size: self.tab_width() as u32,
+                    insert_spaces: matches!(self.indent_style, IndentStyle::Spaces(_)),
+                    ..Default::default()
+                },
+                None,
+            ) {
+                let fut = async move {
+                    let edits = request
+                        .await
+                        .unwrap_or_else(|e| {
+                            log::warn!("LSP formatting failed: {}", e);
+                            Default::default()
+                        })
+                        .unwrap_or_default();
+                    Ok(helix_lsp::util::generate_transaction_from_edits(
+                        &text,
+                        edits,
+                        offset_encoding,
+                    ))
+                };
+                return Some(fut.boxed());
+            }
+        }
 
-        let fut = async move {
-            let edits = request
-                .await
-                .unwrap_or_else(|e| {
-                    log::warn!("LSP formatting failed: {}", e);
-                    Default::default()
-                })
-                .unwrap_or_default();
-            Ok(helix_lsp::util::generate_transaction_from_edits(
-                &text,
-                edits,
-                offset_encoding,
-            ))
-        };
-        Some(fut.boxed())
+        if !reindent {
+            return None;
+        }
+        // Without a formatter, fix the indentation using the indent query.
+        let syntax = self.syntax.as_ref()?;
+        let loader = self.syn_loader.load_full();
+        let query = loader.indent_query(syntax.root_language())?;
+        let changes = helix_core::indent::treesitter_format_changes(
+            query,
+            syntax,
+            &loader,
+            &self.indent_style,
+            self.tab_width(),
+            text.slice(..),
+        );
+        let transaction = helix_core::Transaction::change(&text, changes.into_iter());
+        Some(async move { Ok(transaction) }.boxed())
     }
 
     pub fn save<P: Into<PathBuf>>(
@@ -969,6 +1076,13 @@ impl Document {
         // state without blocking any further edits.
         let text = self.text().clone();
 
+        if self.lossy_decode && !force {
+            bail!(
+                "invalid {} bytes were replaced with U+FFFD; use :w! to save anyway",
+                self.encoding.name()
+            );
+        }
+
         let path = match path {
             Some(path) => helix_stdx::path::canonicalize(path),
             None => {
@@ -980,7 +1094,7 @@ impl Document {
         };
 
         let identifier = self.path().map(|_| self.identifier());
-        let language_servers = self.language_servers.clone();
+        let language_servers: Vec<_> = self.language_servers.values().cloned().collect();
 
         // mark changes up to now as saved
         let current_rev = self.get_current_revision();
@@ -988,11 +1102,17 @@ impl Document {
         let atomic_save = self.config.load().atomic_save;
 
         let encoding_with_bom_info = (self.encoding, self.has_bom);
+        let check_mtime = !force && self.path.as_ref() == Some(&path);
         let last_saved_time = self.last_saved_time;
 
         // We encode the file according to the `Document`'s encoding.
         let future = async move {
             use tokio::fs;
+            // Find unmappable characters before the file is truncated. UTF-8 and UTF-16 can
+            // encode any character.
+            if encoding_with_bom_info.0.output_encoding() != encoding::UTF_8 {
+                to_writer(&mut tokio::io::sink(), encoding_with_bom_info, &text).await?;
+            }
             if let Some(parent) = path.parent() {
                 // TODO: display a prompt asking the user if the directories should be created
                 if !parent.exists() {
@@ -1005,7 +1125,7 @@ impl Document {
             }
 
             // Protect against overwriting changes made externally
-            if !force {
+            if check_mtime {
                 if let Ok(metadata) = fs::metadata(&path).await {
                     if let Ok(mtime) = metadata.modified() {
                         if last_saved_time < mtime {
@@ -1035,6 +1155,12 @@ impl Document {
 
             // Assume it is a hardlink to prevent data loss if the metadata cant be read (e.g. on certain Windows configurations)
             let is_hardlink = helix_stdx::faccess::hardlink_count(&write_path).unwrap_or(2) > 1;
+            let is_symlink = match tokio::fs::symlink_metadata(&write_path).await {
+                Ok(meta) => meta.is_symlink(),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) => return Err(err.into()),
+            };
+            let must_copy = is_hardlink || is_symlink;
             let backup = if path.exists() && atomic_save {
                 let path_ = write_path.clone();
                 // hacks: we use tempfile to handle the complex task of creating
@@ -1046,7 +1172,7 @@ impl Document {
                     let mut builder = tempfile::Builder::new();
                     builder.prefix(path_.file_name()?).suffix(".bck");
 
-                    let backup_path = if is_hardlink {
+                    let backup_path = if must_copy {
                         builder
                             .make_in(path_.parent()?, |backup| std::fs::copy(&path_, backup))
                             .ok()?
@@ -1070,7 +1196,22 @@ impl Document {
             let write_result: anyhow::Result<_> = async {
                 let mut dst = tokio::fs::File::create(&write_path).await?;
                 to_writer(&mut dst, encoding_with_bom_info, &text).await?;
-                dst.sync_all().await?;
+                // Ignore ENOTSUP/EOPNOTSUPP (Operation not supported) errors from sync_all()
+                // This is known to occur on SMB filesystems on macOS where fsync is not supported
+                match dst.sync_all().await {
+                    Ok(_) => (),
+                    Err(err) if err.kind() == io::ErrorKind::Unsupported => (),
+                    // Some extra OS errors are thrown on macOS for example if fsync is not
+                    // available for this filesystem. NOTE: on macOS, ENOTSUP and EOPNOTSUPP are
+                    // not the same code, so we need to suppress the unreachable_patterns lint on
+                    // Unix generally.
+                    #[allow(unreachable_patterns)]
+                    #[cfg(unix)]
+                    Err(err)
+                        if matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EOPNOTSUPP)) => {
+                    }
+                    Err(err) => return Err(err.into()),
+                }
                 Ok(())
             }
             .await;
@@ -1081,7 +1222,7 @@ impl Document {
             };
 
             if let Some(backup) = backup {
-                if is_hardlink {
+                if must_copy {
                     let mut delete = true;
                     if write_result.is_err() {
                         // Restore backup
@@ -1124,7 +1265,7 @@ impl Document {
                 text: text.clone(),
             };
 
-            for (_, language_server) in language_servers {
+            for language_server in language_servers {
                 if !language_server.is_initialized() {
                     continue;
                 }
@@ -1227,6 +1368,7 @@ impl Document {
         &mut self,
         view: &mut View,
         provider_registry: &DiffProviderRegistry,
+        trust_full: bool,
     ) -> Result<(), Error> {
         let encoding = self.encoding;
         let path = match self.path() {
@@ -1241,7 +1383,9 @@ impl Document {
         self.detect_readonly();
 
         let mut file = std::fs::File::open(&path)?;
-        let (rope, ..) = from_reader(&mut file, Some(encoding))?;
+        let (rope, _, has_bom, lossy_decode) = from_reader(&mut file, Some(encoding))?;
+        self.has_bom = has_bom;
+        self.lossy_decode = lossy_decode;
 
         // Calculate the difference between the buffer and source text, and apply it.
         // This is not considered a modification of the contents of the file regardless
@@ -1253,12 +1397,12 @@ impl Document {
         self.pickup_last_saved_time();
         self.detect_indent_and_line_ending();
 
-        match provider_registry.get_diff_base(&path) {
+        match provider_registry.get_diff_base(&path, trust_full) {
             Some(diff_base) => self.set_diff_base(diff_base),
             None => self.diff_handle = None,
         }
 
-        self.version_control_head = provider_registry.get_current_head_name(&path);
+        self.version_control_head = provider_registry.get_current_head_name(&path, trust_full);
 
         Ok(())
     }
@@ -1287,6 +1431,8 @@ impl Document {
         // `take` to remove any prior relative path that may have existed.
         // This will get set in `relative_path()`.
         self.relative_path.take();
+        // Same story: invalidate so the next workspace_root() recomputes against the new path.
+        self.workspace_root.take();
 
         // if parent doesn't exist we still want to open the document
         // and error out when document is saved
@@ -1392,8 +1538,13 @@ impl Document {
     /// Remove a view's selection and inlay hints from this document.
     pub fn remove_view(&mut self, view_id: ViewId) {
         self.selections.remove(&view_id);
+        self.view_data.remove(&view_id);
         self.inlay_hints.remove(&view_id);
         self.jump_labels.remove(&view_id);
+        self.document_highlights.remove(&view_id);
+        self.document_highlight_controllers.remove(&view_id);
+        self.code_action_hints.remove(&view_id);
+        self.code_action_controllers.remove(&view_id);
     }
 
     /// Apply a [`Transaction`] to the [`Document`] to change its text.
@@ -1545,6 +1696,28 @@ impl Document {
             apply_inlay_hint_changes(padding_after_inlay_hints);
         }
 
+        for highlights in self.document_highlights.values_mut() {
+            let text_len = self.text.len_chars();
+            let mut updated = Vec::with_capacity(highlights.ranges.len());
+            for mut range in highlights.ranges.drain(..) {
+                changes.update_positions(
+                    [
+                        (&mut range.start, Assoc::After),
+                        (&mut range.end, Assoc::After),
+                    ]
+                    .into_iter(),
+                );
+                if range.start >= text_len {
+                    continue;
+                }
+                let end = range.end.min(text_len);
+                if range.start < end {
+                    updated.push(range.start..end);
+                }
+            }
+            highlights.ranges = updated;
+        }
+
         helix_event::dispatch(DocumentDidChange {
             doc: self,
             view: view_id,
@@ -1623,8 +1796,6 @@ impl Document {
         if success {
             // reset changeset to fix len
             self.changes = ChangeSet::new(self.text().slice(..));
-            // Sync with changes with the jumplist selections.
-            view.sync_changes(self);
         }
         success
     }
@@ -1680,7 +1851,7 @@ impl Document {
         let savepoint_idx = self
             .savepoints
             .iter()
-            .position(|savepoint_ref| savepoint_ref.as_ptr() == savepoint as *const _)
+            .position(|savepoint_ref| std::ptr::eq(savepoint_ref.as_ptr(), savepoint))
             .expect("Savepoint must belong to this document");
 
         let savepoint_ref = self.savepoints.remove(savepoint_idx);
@@ -1710,8 +1881,6 @@ impl Document {
         if success {
             // reset changeset to fix len
             self.changes = ChangeSet::new(self.text().slice(..));
-            // Sync with changes with the jumplist selections.
-            view.sync_changes(self);
         }
         success
     }
@@ -1745,9 +1914,6 @@ impl Document {
         let mut history = self.history.take();
         history.commit_revision(&transaction, &old_state);
         self.history.set(history);
-
-        // Update jumplist entries in the view.
-        view.apply(&transaction, self);
     }
 
     pub fn id(&self) -> DocumentId {
@@ -1786,6 +1952,7 @@ impl Document {
         );
         self.last_saved_revision = rev;
         self.last_saved_time = save_time;
+        self.lossy_decode = false;
     }
 
     /// Get the document's latest saved revision.
@@ -1795,10 +1962,34 @@ impl Document {
 
     /// Get the current revision number
     pub fn get_current_revision(&mut self) -> usize {
+        self.current_revision()
+    }
+
+    pub(crate) fn current_revision(&self) -> usize {
         let history = self.history.take();
         let current_revision = history.current_revision();
         self.history.set(history);
         current_revision
+    }
+
+    /// Maps a selection of the text at history revision `revision` to the current text.
+    pub(crate) fn map_selection_from_revision(
+        &self,
+        selection: &Selection,
+        revision: usize,
+    ) -> Selection {
+        let history = self.history.take();
+        let committed = (history.current_revision() != revision)
+            .then(|| history.changes_since(revision))
+            .flatten();
+        self.history.set(history);
+        let mut selection = selection.clone();
+        if let Some(committed) = committed {
+            selection = selection.map(committed.changes());
+        }
+        selection
+            .map(&self.changes)
+            .ensure_invariants(self.text.slice(..))
     }
 
     /// Corresponding language scope name. Usually `source.<lang>`.
@@ -1830,9 +2021,32 @@ impl Document {
         self.language.as_deref()
     }
 
+    /// The language configuration of the injection layer at `byte_pos`,
+    /// so language-specific behavior follows embedded languages. Falls back to the
+    /// document's root language config when there is no syntax tree.
+    pub fn language_config_at<'a>(
+        &'a self,
+        loader: &'a syntax::Loader,
+        byte_pos: usize,
+    ) -> Option<&'a LanguageConfiguration> {
+        match self.syntax() {
+            Some(syntax) => {
+                let layer = syntax.layer_for_byte_range(byte_pos as u32, byte_pos as u32);
+                Some(&**loader.language(syntax.layer(layer).language).config())
+            }
+            None => self.language_config(),
+        }
+    }
+
     /// Current document version, incremented at each change.
     pub fn version(&self) -> i32 {
         self.version
+    }
+
+    pub fn word_completion_enabled(&self) -> bool {
+        self.language_config()
+            .and_then(|lang_config| lang_config.word_completion.and_then(|c| c.enable))
+            .unwrap_or_else(|| self.config.load().word_completion.enable)
     }
 
     pub fn path_completion_enabled(&self) -> bool {
@@ -1880,6 +2094,12 @@ impl Document {
 
     pub fn supports_language_server(&self, id: LanguageServerId) -> bool {
         self.language_servers().any(|l| l.id() == id)
+    }
+
+    pub fn servers_to_load(&self) -> bool {
+        self.language_config()
+            .map(|lang| !lang.language_servers.is_empty() || lang.debugger.is_some())
+            .unwrap_or(false)
     }
 
     pub fn diff_handle(&self) -> Option<&DiffHandle> {
@@ -1953,8 +2173,8 @@ impl Document {
 
     #[inline]
     /// File path on disk.
-    pub fn path(&self) -> Option<&PathBuf> {
-        self.path.as_ref()
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     /// File path as a URL.
@@ -1963,7 +2183,7 @@ impl Document {
     }
 
     pub fn uri(&self) -> Option<helix_core::Uri> {
-        Some(self.path()?.clone().into())
+        Some(self.path()?.into())
     }
 
     #[inline]
@@ -2011,6 +2231,20 @@ impl Document {
                     .map(|path| helix_stdx::path::get_relative_path(path).to_path_buf())
             })
             .as_deref()
+    }
+
+    /// The workspace root for this document — the nearest ancestor that contains a `.git`, `.svn`,
+    /// `.jj`, or `.helix`. Falls back to the current working directory's workspace when the
+    /// document has no path (scratch buffers). Lazily memoised on first call.
+    pub fn workspace_root(&self) -> &Path {
+        self.workspace_root
+            .get_or_init(|| match self.path.as_deref() {
+                Some(p) => p
+                    .parent()
+                    .map(|dir| helix_loader::find_workspace_in(dir).0)
+                    .unwrap_or_else(|| helix_loader::find_workspace().0),
+                None => helix_loader::find_workspace().0,
+            })
     }
 
     pub fn display_name(&self) -> Cow<'_, str> {
@@ -2184,7 +2418,12 @@ impl Document {
     /// language config with auto pairs configured, returns that;
     /// otherwise, falls back to the global auto pairs config. If the global
     /// config is false, then ignore language settings.
-    pub fn auto_pairs<'a>(&'a self, editor: &'a Editor) -> Option<&'a AutoPairs> {
+    pub fn auto_pairs<'a>(
+        &'a self,
+        editor: &'a Editor,
+        loader: &'a syntax::Loader,
+        view: &View,
+    ) -> Option<&'a AutoPairs> {
         let global_config = (editor.auto_pairs).as_ref();
 
         // NOTE: If the user specifies the global auto pairs config as false, then
@@ -2196,10 +2435,17 @@ impl Document {
             }
         }
 
-        match &self.language {
-            Some(lang) => lang.as_ref().auto_pairs.as_ref().or(global_config),
-            None => global_config,
-        }
+        self.syntax
+            .as_ref()
+            .and_then(|syntax| {
+                let selection = self.selection(view.id).primary();
+                let (start, end) = selection.into_byte_range(self.text().slice(..));
+                let layer = syntax.layer_for_byte_range(start as u32, end as u32);
+
+                let lang_config = loader.language(syntax.layer(layer).language).config();
+                lang_config.auto_pairs.as_ref()
+            })
+            .or(global_config)
     }
 
     pub fn snippet_ctx(&self) -> SnippetRenderCtx {
@@ -2293,6 +2539,61 @@ impl Document {
         self.jump_labels.remove(&view_id);
     }
 
+    pub fn set_document_highlights(
+        &mut self,
+        view_id: ViewId,
+        ranges: Vec<std::ops::Range<usize>>,
+    ) {
+        if ranges.is_empty() {
+            self.document_highlights.remove(&view_id);
+        } else {
+            self.document_highlights
+                .insert(view_id, DocumentHighlights { ranges });
+        }
+    }
+
+    pub fn clear_document_highlights(&mut self, view_id: ViewId) {
+        self.document_highlights.remove(&view_id);
+    }
+
+    pub fn clear_all_document_highlights(&mut self) {
+        self.document_highlights.clear();
+        self.document_highlight_controllers.clear();
+    }
+
+    pub fn document_highlights(&self, view_id: ViewId) -> Option<&[std::ops::Range<usize>]> {
+        self.document_highlights
+            .get(&view_id)
+            .map(|highlights| highlights.ranges.as_slice())
+    }
+
+    pub fn document_highlight_controller(&mut self, view_id: ViewId) -> &mut TaskController {
+        self.document_highlight_controllers
+            .entry(view_id)
+            .or_default()
+    }
+
+    pub fn set_code_action_hints(&mut self, view_id: ViewId) {
+        self.code_action_hints.insert(view_id);
+    }
+
+    pub fn clear_code_action_hints(&mut self, view_id: ViewId) {
+        self.code_action_hints.remove(&view_id);
+    }
+
+    pub fn clear_all_code_action_hints(&mut self) {
+        self.code_action_hints.clear();
+        self.code_action_controllers.clear();
+    }
+
+    pub fn code_action_hints(&self, view_id: ViewId) -> bool {
+        self.code_action_hints.contains(&view_id)
+    }
+
+    pub fn code_action_controller(&mut self, view_id: ViewId) -> &mut TaskController {
+        self.code_action_controllers.entry(view_id).or_default()
+    }
+
     /// Get the inlay hints for this document and `view_id`.
     pub fn inlay_hints(&self, view_id: ViewId) -> Option<&DocumentInlayHints> {
         self.inlay_hints.get(&view_id)
@@ -2302,6 +2603,10 @@ impl Document {
     /// (since it often means inlay hints have been fully deactivated).
     pub fn reset_all_inlay_hints(&mut self) {
         self.inlay_hints = Default::default();
+    }
+
+    pub fn has_language_server_with_feature(&self, feature: LanguageServerFeature) -> bool {
+        self.language_servers_with_feature(feature).next().is_some()
     }
 }
 
@@ -2516,6 +2821,24 @@ mod test {
             .to_string(),
             helix_core::NATIVE_LINE_ENDING.as_str()
         );
+    }
+
+    #[test]
+    fn detect_encoding_past_first_read() {
+        let mut bytes = b"a\n".repeat(BUF_SIZE);
+        bytes.extend(b"caf\xe9\n");
+        let (rope, encoding, ..) = from_reader(&mut bytes.as_slice(), None).unwrap();
+        assert_eq!(encoding, encoding::WINDOWS_1252);
+        assert!(rope.to_string().ends_with("café\n"));
+    }
+
+    #[test]
+    fn forced_encoding_keeps_foreign_bom_as_text() {
+        let utf8_bom = "\u{feff}é".as_bytes();
+        let (rope, _, has_bom, _) =
+            from_reader(&mut &utf8_bom[..], Some(encoding::WINDOWS_1252)).unwrap();
+        assert_eq!(rope, "ï»¿Ã©");
+        assert!(!has_bom);
     }
 
     macro_rules! decode {

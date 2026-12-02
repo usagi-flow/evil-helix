@@ -14,7 +14,7 @@ use crate::{
     position::char_idx_at_visual_block_offset,
     syntax,
     text_annotations::TextAnnotations,
-    textobject::TextObject,
+    textobject::{textobject_layers, TextObject},
     tree_sitter::Node,
     visual_offset_from_block, Range, RopeSlice, Selection, Syntax,
 };
@@ -123,8 +123,8 @@ pub fn move_vertically_visual(
         text_fmt,
         annotations,
     );
-    if dir == Direction::Forward {
-        new_pos += (virtual_rows != 0) as usize;
+    if dir == Direction::Forward && virtual_rows != 0 {
+        new_pos = next_grapheme_boundary(slice, new_pos);
     }
 
     // Special-case to avoid moving to the end of the last non-empty line.
@@ -787,42 +787,41 @@ fn reached_target(target: WordMotionTarget, prev_ch: char, next_ch: char) -> boo
     }
 }
 
-/// Finds the range of the next or previous textobject in the syntax sub-tree of `node`.
+/// Finds the range of the next or previous textobject in the syntax tree.
 /// Returns the range in the forwards direction.
-#[allow(clippy::too_many_arguments)]
 pub fn goto_treesitter_object(
     slice: RopeSlice,
     range: Range,
     object_name: &str,
     dir: Direction,
-    slice_tree: &Node,
     syntax: &Syntax,
     loader: &syntax::Loader,
     count: usize,
 ) -> Range {
-    let textobject_query = loader.textobject_query(syntax.root_language());
     let get_range = move |range: Range| -> Option<Range> {
         let byte_pos = slice.char_to_byte(range.cursor(slice));
 
+        // Walk the layers at the cursor with each language's own tree and textobject query.
+        // Resolved per step so the motion can cross into and out of injected regions.
         let cap_name = |t: TextObject| format!("{}.{}", object_name, t);
-        let nodes = textobject_query?.capture_nodes_any(
-            &[
-                &cap_name(TextObject::Movement),
-                &cap_name(TextObject::Around),
-                &cap_name(TextObject::Inside),
-            ],
-            slice_tree,
-            slice,
-        )?;
-
-        let node = match dir {
-            Direction::Forward => nodes
-                .filter(|n| n.start_byte() > byte_pos)
-                .min_by_key(|n| (n.start_byte(), Reverse(n.end_byte())))?,
-            Direction::Backward => nodes
-                .filter(|n| n.end_byte() < byte_pos)
-                .max_by_key(|n| (n.end_byte(), Reverse(n.start_byte())))?,
-        };
+        let cap_names = [
+            cap_name(TextObject::Movement),
+            cap_name(TextObject::Around),
+            cap_name(TextObject::Inside),
+        ];
+        let cap_names = cap_names.each_ref().map(String::as_str);
+        let node =
+            textobject_layers(syntax, loader, byte_pos as u32).find_map(|(query, root)| {
+                let nodes = query.capture_nodes_any(&cap_names, &root, slice)?;
+                match dir {
+                    Direction::Forward => nodes
+                        .filter(|n| n.start_byte() > byte_pos)
+                        .min_by_key(|n| (n.start_byte(), Reverse(n.end_byte()))),
+                    Direction::Backward => nodes
+                        .filter(|n| n.end_byte() < byte_pos)
+                        .max_by_key(|n| (n.end_byte(), Reverse(n.start_byte()))),
+                }
+            })?;
 
         let len = slice.len_bytes();
         let start_byte = node.start_byte();
@@ -2676,5 +2675,26 @@ mod test {
             let actual = crate::test::plain(s.as_ref(), &selection);
             assert_eq!(actual, expected, "\nbefore: `{:?}`", before);
         }
+    }
+
+    #[test]
+    fn goto_function_from_comment() {
+        let loader = crate::config::default_lang_loader();
+        let lang = loader.language_for_name("rust").unwrap();
+        let source = "fn a() {\n    // hello\n}\nfn b() {}\n";
+        let doc = Rope::from(source);
+        let text = doc.slice(..);
+        let syntax = Syntax::new(text, lang, &loader).unwrap();
+        let range = goto_treesitter_object(
+            text,
+            Range::point(source.find("hello").unwrap()),
+            "function",
+            Direction::Forward,
+            &syntax,
+            &loader,
+            1,
+        );
+        let b = source.find("fn b").unwrap();
+        assert_eq!(range, Range::new(b, b + "fn b() {}".len()));
     }
 }

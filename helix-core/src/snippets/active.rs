@@ -61,10 +61,17 @@ impl ActiveSnippet {
 
     /// maps the active snippets through a `ChangeSet` updating all tabstop ranges
     pub fn map(&mut self, changes: &ChangeSet) -> bool {
+        // A change that replaces all of the snippet's text, like undoing its insertion, ends
+        // the snippet even though the new text is inserted where the snippet was.
+        let replaced = self.ranges.iter().all(|range| {
+            changes
+                .changes_iter()
+                .any(|(from, to, _)| from <= range.start && range.end <= to)
+        });
         let positions_to_map = self.ranges.iter_mut().flat_map(|range| {
             [
                 (&mut range.start, Assoc::After),
-                (&mut range.end, Assoc::Before),
+                (&mut range.end, Assoc::After),
             ]
         });
         changes.update_positions(positions_to_map);
@@ -72,14 +79,9 @@ impl ActiveSnippet {
         for (i, tabstop) in self.tabstops.iter_mut().enumerate() {
             if self.active_tabstops.contains(&TabstopIdx(i)) {
                 let positions_to_map = tabstop.ranges.iter_mut().flat_map(|range| {
-                    let end_assoc = if range.start == range.end {
-                        Assoc::Before
-                    } else {
-                        Assoc::After
-                    };
                     [
-                        (&mut range.start, Assoc::Before),
-                        (&mut range.end, end_assoc),
+                        (&mut range.start, Assoc::After),
+                        (&mut range.end, Assoc::After),
                     ]
                 });
                 changes.update_positions(positions_to_map);
@@ -110,11 +112,9 @@ impl ActiveSnippet {
                 tabstop_i += 1;
                 let retain = snippet_range.start <= snippet_range.end;
                 if retain {
-                    range.start = range.start.max(snippet_range.start);
-                    range.end = range.end.max(range.start).min(snippet_range.end);
                     // guaranteed by assoc
                     debug_assert!(prev.start <= range.start);
-                    debug_assert!(range.start <= range.end);
+                    range.end = range.end.max(range.start);
                     if prev.end > range.start {
                         // not really sure what to do in this case. It shouldn't
                         // really occur in practice, the below just ensures
@@ -127,7 +127,7 @@ impl ActiveSnippet {
                 retain
             });
         }
-        self.ranges.iter().all(|range| range.end <= range.start)
+        replaced || self.ranges.iter().all(|range| range.end <= range.start)
     }
 
     pub fn next_tabstop(&mut self, current_selection: &Selection) -> (Selection, bool) {
@@ -156,13 +156,15 @@ impl ActiveSnippet {
         }
         None
     }
-    // computes the primary idx adjusted for the number of cursors in the current tabstop
+    /// Computes the primary index adjusted for the number of cursors in the current tabstop.
+    /// We allow for the selection range to 1 over the end to avoid issues with tabstops
+    /// at the very end of snippets.
     fn primary_idx(&self, current_selection: &Selection) -> usize {
         let primary: Range = current_selection.primary().into();
         let res = self
             .ranges
             .iter()
-            .position(|&range| range.contains(primary));
+            .position(|&range| range.start <= primary.start && primary.end <= range.end + 1);
         res.unwrap_or_else(|| {
             unreachable!(
                 "active snippet must be valid {current_selection:?} {:?}",
@@ -172,8 +174,8 @@ impl ActiveSnippet {
     }
 
     fn activate_tabstop(&mut self) -> bool {
-        let tabstop = &self[self.current_tabstop];
-        if tabstop.has_placeholder() && tabstop.ranges.iter().all(|range| range.is_empty()) {
+        // We can activate a tabstop if are not at the final one
+        if self.current_tabstop.0 == self.tabstops.len() - 1 {
             return false;
         }
         self.active_tabstops.clear();
@@ -201,16 +203,25 @@ impl ActiveSnippet {
     }
 
     pub fn insert_subsnippet(mut self, snippet: RenderedSnippet) -> Option<Self> {
-        if snippet.ranges.len() % self.ranges.len() != 0
+        if !snippet.ranges.len().is_multiple_of(self.ranges.len())
             || !is_exact_subset(self.ranges.iter().copied(), snippet.ranges.iter().copied())
         {
             log::warn!("number of subsnippets did not match, discarding outer snippet");
             return ActiveSnippet::new(snippet);
         }
-        let mut cnt = 0;
+        // The splice below replaces the current tabstop with the subsnippet's tabstops,
+        // which shifts the indices of the later ones.
+        let current = self.current_tabstop.0;
+        let added = snippet.tabstops.len() - 1;
+        for tabstop in &mut self.tabstops {
+            if let Some(parent) = &mut tabstop.parent {
+                if parent.0 > current {
+                    parent.0 += added;
+                }
+            }
+        }
         let parent = self[self.current_tabstop].parent;
         let tabstops = snippet.tabstops.into_iter().map(|mut tabstop| {
-            cnt += 1;
             if let Some(parent) = &mut tabstop.parent {
                 parent.0 += self.current_tabstop.0;
             } else {
@@ -233,6 +244,34 @@ mod tests {
 
     use crate::snippets::{ActiveSnippet, Snippet, SnippetRenderCtx};
     use crate::{Selection, Transaction};
+
+    /// Accepting a snippet completion inside a snippet keeps the parent links acyclic.
+    #[test]
+    fn subsnippet_parents_acyclic() {
+        let mut doc = Rope::from("\n");
+        let outer = Snippet::parse("(${1:a} ${3:x ${2:y}})").unwrap();
+        let (tx, _, rendered) = outer.render(
+            &doc,
+            &Selection::point(0),
+            |_| (0, 0),
+            &mut SnippetRenderCtx::test_ctx(),
+        );
+        tx.apply(&mut doc);
+        let mut active = ActiveSnippet::new(rendered).unwrap();
+        // Accept `f($1)` inside tabstop 1.
+        let sub = Snippet::parse("f(${1:p})").unwrap();
+        let (tx, _, rendered) = sub.render(
+            &doc,
+            &Selection::point(2),
+            |_| (2, 2),
+            &mut SnippetRenderCtx::test_ctx(),
+        );
+        active.map(tx.changes());
+        tx.apply(&mut doc);
+        let active = active.insert_subsnippet(rendered).unwrap();
+        // `y` (now tabstop 2) keeps `x ${2:y}` (now 3) as its parent, not itself.
+        assert_eq!(active.tabstops[2].parent.map(|p| p.0), Some(3));
+    }
 
     #[test]
     fn fully_remove() {
@@ -268,5 +307,21 @@ mod tests {
         assert!(transaction.apply(&mut doc));
         assert_eq!(doc, "sizeof()\n");
         assert!(ActiveSnippet::new(snippet).is_none());
+    }
+
+    #[test]
+    fn undo_insertion_ends_snippet() {
+        let original = Rope::from("fnab\n");
+        let mut doc = original.clone();
+        let snippet = Snippet::parse("foo(${1:a}, ${2:b})$0").unwrap();
+        let (transaction, _, snippet) = snippet.render(
+            &doc,
+            &Selection::point(4),
+            |_| (0, 4),
+            &mut SnippetRenderCtx::test_ctx(),
+        );
+        assert!(transaction.apply(&mut doc));
+        let mut snippet = ActiveSnippet::new(snippet).unwrap();
+        assert!(snippet.map(transaction.invert(&original).changes()));
     }
 }
