@@ -22,6 +22,8 @@ use std::{
 };
 
 pub use default_evil::default_evil;
+pub use default::default;
+use macros::key;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct KeyTrieNode {

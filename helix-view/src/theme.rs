@@ -316,7 +316,7 @@ fn build_theme_values(
     Vec<Style>,
     usize,
     Vec<String>,
-) {
+) -> (HashMap<String, Style>, Vec<String>, Vec<Style>, Vec<String>) {
     let mut styles = HashMap::new();
     let mut scopes = Vec::new();
     let mut highlights = Vec::new();
@@ -357,8 +357,6 @@ fn build_theme_values(
         styles.insert(name.clone(), style);
         scopes.push(name);
         highlights.push(style);
-        // .iter()
-        // .enumerate();
 
         rainbow_length += 1;
     }

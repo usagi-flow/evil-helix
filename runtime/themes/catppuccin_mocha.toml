@@ -128,6 +128,8 @@
 
 rainbow = ["red", "yellow", "green", "blue", "teal", "pink"]
 
+rainbow = ["red", "yellow", "green", "blue", "teal", "pink"]
+
 error = "red"
 warning = "yellow"
 info = "sky"
